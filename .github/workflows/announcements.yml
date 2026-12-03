@@ -123,6 +123,9 @@ jobs:
           # Fresh JWT per run via POST /auth/login — no pasted cookie to expire.
           NEPSE_EMAIL: ${{ secrets.NEPSE_EMAIL }}
           NEPSE_PASSWORD: ${{ secrets.NEPSE_PASSWORD }}
+          # Base32 authenticator key of the poster account (it has 2FA since
+          # 2026-11-19); batch-post-news.js answers the login code step with it.
+          NEPSE_TOTP_SECRET: ${{ secrets.NEPSE_TOTP_SECRET }}
         # Scheduled runs scan today only; a manual run can reach further back to
         # recover items an earlier failure dropped. Those items were never
         # cached as posted, so widening the window is enough to pick them up -
