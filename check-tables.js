@@ -4,11 +4,13 @@
 //
 // Runs every fixture in table-fixtures/ through the REAL pipeline
 // (fetch-announcements.js --classify-test, no network, no Gemini key) and
-// compares the <table> / <thead> counts against table-fixtures/expected.json.
-// Exit code 1 on any mismatch.
+// compares the <table> / <thead> counts (and, where a fixture states it, the
+// <tr> count) against table-fixtures/expected.json. Exit code 1 on any mismatch.
 //
 // Run this after ANY change to classifyLine, isTableHeaderRowLine,
-// isBridgeLabel, headerCells or detectFinancialTables. The header heuristics
+// isBridgeLabel, headerCells, detectFinancialTables, the cell regex
+// (TABLE_CELL_RE / findRowCells / splitSerial) or structuralRow /
+// fitStructuralRow. The header heuristics
 // are mutually load-bearing: loosening a weak marker to rescue one notice has
 // twice turned ordinary prose into a table header, and tightening a section
 // band has twice shattered a balance sheet into one table per section. The
@@ -27,15 +29,21 @@ let fail = 0;
 let pass = 0;
 for (const name of Object.keys(expected)) {
   if (name.startsWith("_")) continue;
-  const file = path.join(DIR, `${name}.txt`);
+  // <name>.txt  = OCR text, run through the posting path (--classify-test)
+  // <name>.html = a PUBLISHED body, run through retableStoredHtml - the function
+  //               retable-posts.js applies to live posts (--retable-test)
+  const txt = path.join(DIR, `${name}.txt`);
+  const stored = path.join(DIR, `${name}.html`);
+  const file = fs.existsSync(txt) ? txt : stored;
   if (!fs.existsSync(file)) {
-    console.log(`MISSING  ${name}.txt`);
+    console.log(`MISSING  ${name}.txt / ${name}.html`);
     fail++;
     continue;
   }
+  const flag = file === txt ? "--classify-test" : "--retable-test";
   let out = "";
   try {
-    out = execFileSync("node", [SCRAPER, `--classify-test=${file}`], {
+    out = execFileSync("node", [SCRAPER, `${flag}=${file}`], {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
@@ -48,14 +56,21 @@ for (const name of Object.keys(expected)) {
   const html = out.slice(out.indexOf("--- HTML ---"));
   const tables = (html.match(/<table>/g) || []).length;
   const thead = (html.match(/<thead>/g) || []).length;
+  // Every <tr>, the <thead> one included. Optional per fixture: a table that is
+  // CUT SHORT still counts as one <table> with one <thead>, so the two counts
+  // above cannot see rows left outside it as paragraphs. `rows` can.
+  const rows = (html.match(/<tr>/g) || []).length;
   const want = expected[name];
-  if (tables === want.tables && thead === want.thead) {
+  const rowsOk = want.rows === undefined || rows === want.rows;
+  if (tables === want.tables && thead === want.thead && rowsOk) {
     pass++;
   } else {
     fail++;
     console.log(
-      `FAIL     ${name}: got tables=${tables} thead=${thead}, ` +
-        `want tables=${want.tables} thead=${want.thead}  (${want.note})`
+      `FAIL     ${name}: got tables=${tables} thead=${thead} rows=${rows}, ` +
+        `want tables=${want.tables} thead=${want.thead}` +
+        (want.rows === undefined ? "" : ` rows=${want.rows}`) +
+        `  (${want.note})`
     );
   }
 }

@@ -28,6 +28,10 @@ pending-rephrasings.json
 imported-rephrasings.json
 last-gemini-failure.txt
 logs/
+# retable-posts.js: dry-run report / previews, and the bodies it saved before
+# rewriting them. Machine-local; the backup is the undo file, keep it on disk.
+retable-out/
+retable-backup-*.json
 
 # ─── Build / vendored ───
 node_modules/

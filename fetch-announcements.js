@@ -255,6 +255,16 @@ const cliClassify = (() => {
   return a ? a.substring("--classify-test=".length).trim() : null;
 })();
 
+// --retable-test=FILE — offline harness for retableStoredHtml. FILE holds one
+// PUBLISHED body (english_content / nepali_content exactly as the API returns
+// it); prints the regrouped HTML. No network, no key, nothing written. This is
+// the function retable-posts.js applies to live posts, so check-tables.js runs
+// the *.html fixtures through it.
+const cliRetable = (() => {
+  const a = args.find((x) => x.startsWith("--retable-test="));
+  return a ? a.substring("--retable-test=".length).trim() : null;
+})();
+
 // ─── readline ───
 let _rl;
 function getRL() {
@@ -1764,12 +1774,23 @@ function looksLikeTitleDuplicate(summary, title) {
 // comma-separated thousands, decimals, parenthesized negatives (financial
 // convention), and the Devanagari danda separator "।" used in some legacy
 // notices (e.g. "रु. १५८।०४" instead of "१५८.०४").
-const TABLE_CELL_RE = /(?:^|\s)(\(?-?[\d०-९][\d०-९,]*(?:[.।][\d०-९]+)?\)?)(?=\s|$|।)/g;
+// 2026-11-17: a "%" written straight after the number belongs to the cell. The
+// lookahead demands whitespace / end right after the cell, so with digits only
+// "3.70%" was not a cell AT ALL: "Return on average assets 3.70% 3.61%" carried
+// zero cells, failed the row test, hit detectFinancialTables' real-break arm
+// and CLOSED the table. Every ratio row under it, and each ordinary row left
+// alone between two of them, published as a loose paragraph (post 6851, Hulas
+// Finserv AGM: 13 rows in the table, 10 below it). Both "(3.70%)" and
+// "(3.70)%" are accepted.
+const TABLE_CELL_RE = /(?:^|\s)(\(?-?[\d०-९][\d०-९,]*(?:[.।][\d०-९]+)?%?\)?%?)(?=\s|$|।)/g;
 
 // True if a cell value looks like a real financial number (not just a count).
 // Used to filter false positives on 2-cell rows.
 function isFinancialNumeric(value) {
-  if (/[,.]/.test(value)) return true;             // has thousands separator or decimal
+  // Thousands separator, decimal, or a percent sign. A figure written with "%"
+  // is a ratio by notation, however few digits it has ("Debt Equity Ratio
+  // ६८.८९% १४%" - the bare "१४%" used to void the first row under the header).
+  if (/[,.%]/.test(value)) return true;
   const digits = value.replace(/[^\d०-९]/g, "");
   return digits.length >= 5;                       // long bare number (e.g. shareholding)
 }
@@ -1780,10 +1801,21 @@ function isFinancialNumeric(value) {
 // row as a numbered-list item (which is what stranded every serial-numbered
 // balance-sheet row as a flat <p> — Garima Samriddhi Yojana, 2026-07-03).
 function isSerialCell(value) {
-  if (/[,.।]/.test(value)) return false;
+  if (/[,.।%]/.test(value)) return false;          // "5%" is a figure, never a row index
   const digits = value.replace(/[^\d०-९]/g, "");
   return digits.length >= 1 && digits.length <= 3;
 }
+
+// OUTLINE serial - "1.1", "3.10", "२.१", "1.2.3". NRB-format quarterly results
+// number every line this way:
+//   "1.1 Paid up Capital 89507.20 89507.20 78343.28"
+//   "2.2 Money at Call and Short Notice - - -"
+// isSerialCell refuses anything with a dot, so splitSerial read the leading
+// "1.1" as "a line that opens with a figure" and rejected the whole row. In
+// post 6839 (Aatmanirbhar Laghubitta Q1) that was EVERY line of the statement:
+// 40 rows published as paragraphs around one two-row table. One or two digits
+// per level, so a real figure ("89507.20", "2275261.97") can never match.
+const OUTLINE_SERIAL_RE = /^[\d०-९]{1,2}(?:\.[\d०-९]{1,2}){1,2}$/;
 
 function findNumericCells(text) {
   TABLE_CELL_RE.lastIndex = 0;
@@ -1795,7 +1827,14 @@ function findNumericCells(text) {
     const cellStart = m.index + (m[0].length - m[1].length);
     cells.push({ value: m[1], start: cellStart, end: cellStart + m[1].length });
   }
-  return cells;
+  // A percent figure with WORDS still to come after it is label text, not a
+  // cell: "१०.२५% एनआईसी एशिया डिबेञ्चर २०८५ १,००० १,०००,०००" names the
+  // debenture. Before "%" joined TABLE_CELL_RE such a token was invisible here;
+  // dropping it keeps every row that parsed then parsing exactly the same now.
+  // Only a percent in the trailing value region is new.
+  return cells.filter(
+    (c) => !c.value.includes("%") || !WORD_CHAR_RE.test(text.slice(c.end))
+  );
 }
 
 // ── Row cells = numeric cells + explicit empty-cell placeholders ──
@@ -1830,16 +1869,115 @@ function findCells(text) {
 // (looksLikeDataRowText) and emission (tableRowFromText) can never disagree.
 // `reject` = the line opens with a number that is NOT a serial, i.e. a real
 // numbered list item ("1. ...").
-function splitSerial(cells) {
+// `text` is the line the cells came from. It is needed only for the OUTLINE
+// serial: "1.1" is also the shape of a small figure and of a numbered CLAUSE,
+// so it counts as a serial only when
+//   * LETTERS follow it before the next cell - a label, so a values-only line
+//     ("2.75 3.50 4.25 5.00") still rejects exactly as before, and
+//   * NO letter follows that next cell - the rest of the line is pure values,
+//     so "1.1 The Company issued 1,00,000 shares at Rs. 100 each" still
+//     rejects exactly as before. The plain serial has classifyLine's numbered-
+//     list rules standing in front of it; "1.1" has nothing, so it carries the
+//     strict test itself.
+// All three callers pass `text`, so validation and emission cannot disagree.
+function splitSerial(cells, text) {
   if (cells.length === 0) return { dataCells: [], reject: true };
   const first = cells[0];
   if (first.start < 3) {
-    if (first.kind === "num" && isSerialCell(first.value) && cells.length >= 3) {
-      return { dataCells: cells.slice(1), reject: false };   // serial stays in the label
+    if (first.kind === "num" && cells.length >= 3) {
+      if (isSerialCell(first.value)) {
+        return { dataCells: cells.slice(1), reject: false };   // serial stays in the label
+      }
+      if (text && OUTLINE_SERIAL_RE.test(first.value) &&
+          WORD_CHAR_RE.test(text.slice(first.end, cells[1].start)) &&
+          isPureValueRegion(text.slice(cells[1].start))) {
+        return { dataCells: cells.slice(1), reject: false };   // "1.1" stays in the label too
+      }
     }
     return { dataCells: cells, reject: true };
   }
   return { dataCells: cells, reject: false };
+}
+
+// Currency marks are the one kind of word allowed between cells: "2 Green
+// Special Bachat 2.75 Rs. 1,000". The emitter drops them, the unit is already
+// in the column header.
+const CURRENCY_MARK_RE = /(?:^|\s)(?:रु\.?|N?Rs\.?|NPR)(?=\s|$)/gi;
+
+// A character that makes a WORD. LETTER_RE cannot be used on a value region:
+// its Devanagari range runs through U+0964 / U+0965, the danda and double
+// danda, and the danda is this pipeline's alternate DECIMAL POINT ("५५२।००").
+// With LETTER_RE every row written that way would read as "has words after its
+// first figure" - caught by replaying the stored corpus, where 400+ such rows
+// fell out of their tables.
+const WORD_CHAR_RE = /[A-Za-zऀ-ॣ॰-ॿ]/;
+
+// True when `region` - the text from a row's first data cell to the end of the
+// line - holds figures only. See the PURE VALUE REGION rule in
+// looksLikeDataRowText.
+function isPureValueRegion(region) {
+  return !WORD_CHAR_RE.test(region.replace(CURRENCY_MARK_RE, " "));
+}
+
+// The value region of a row with every CELL blanked out: what is left between
+// and after the figures. LETTER_RE may be run on THIS (never on the raw region,
+// see WORD_CHAR_RE): a danda inside a cell ("५।००") is that cell's decimal
+// point and is gone with it, while a danda the cells did not claim - the tail
+// of a date "२०८२।०३।३१", a sentence end - is still here and still rejects.
+function valueRegionRest(text, dataCells) {
+  let rest = "";
+  let pos = dataCells[0].start;
+  for (const c of dataCells) {
+    rest += text.slice(pos, c.start) + " ";
+    pos = c.end;
+  }
+  return rest + text.slice(pos);
+}
+
+// A figure whose decimal point is the danda: "१०।००", "(२१।०५२६)".
+// isFinancialNumeric does not know it (no "." or ","), so it is vouched for
+// only where the caller has other proof of a row.
+const DANDA_DECIMAL_RE = /^\(?-?[\d०-९][\d०-९,]*।[\d०-९]+\)?$/;
+
+// A label that ends on one of these is the front half of an EXPRESSION, and the
+// figures after it are the back half, not cells:
+//   "Cash Credit Loan Base Rate + 1.00% to 3.00% -"     (… to | 3.00% | -)
+//   "Personal Loan/Overdraft BR + 1.00% - 3.00%"        (… BR + | 1.00% | - | 3.00%)
+// Seating those in columns cuts a rate range in two. Interest-rate schedules
+// are built from such cells and stay paragraphs, as they always have.
+const LABEL_CONNECTOR_RE = /(?:^|\s)(?:\+|-|–|—|to|upto|and|or|plus|minus|देखि|र|वा)$/i;
+
+// Cells of a line as the ROW test and the row EMITTER see them - one function,
+// so the two can never disagree about which figures are cells.
+// A PERCENT figure is new here (2026-11-17) and is admitted only where it is
+// unambiguous - a clean run of values behind a plain label:
+//   "Return on average assets 3.70% 3.61%"            -> 2 cells
+//   "4.1 Capital Fund to RWA 16.33% 15.73% 18.58%"    -> 3 cells
+// Anything less and the line is read EXACTLY as it was before "%" joined
+// TABLE_CELL_RE, percent figures invisible:
+//   * words in the value region - "Tier 1 Capital to RWA 11.23% 10.10%": the
+//     "1" opens the region and "Capital to RWA" follows it. (structuralRow
+//     seats this one correctly, label intact.)
+//   * anything but whitespace BETWEEN the cells - "Base Rate – 6% + 2%"
+//   * a percent figure inside the label - "BR+ 1.00% to BR + 3.00% 6.75%"
+//   * a label ending on a connector - see LABEL_CONNECTOR_RE
+// So a percent can only ever ADD cells to a line that is plainly a row.
+function findRowCells(text) {
+  const cells = findCells(text);
+  const isPct = (c) => c.kind === "num" && c.value.includes("%");
+  if (!cells.some(isPct)) return cells;
+  const withoutPct = () => cells.filter((c) => !isPct(c));
+  const { dataCells, reject } = splitSerial(cells, text);
+  if (reject || dataCells.length === 0) return withoutPct();
+  if (!isPureValueRegion(text.slice(dataCells[0].start))) return withoutPct();
+  if (!DATA_ROW_TAIL_OK_RE.test(text.slice(dataCells[dataCells.length - 1].end))) return withoutPct();
+  for (let i = 1; i < dataCells.length; i++) {
+    if (text.slice(dataCells[i - 1].end, dataCells[i].start).trim() !== "") return withoutPct();
+  }
+  const label = text.slice(0, dataCells[0].start).trim();
+  if (/[\d०-९]%/.test(label)) return withoutPct();
+  if (LABEL_CONNECTOR_RE.test(label)) return withoutPct();
+  return cells;
 }
 
 // Tag-agnostic core of the data-row test. Split out of looksLikeTableRow so
@@ -1849,12 +1987,30 @@ function splitSerial(cells) {
 // post 5520 "Machhapuchchhre SIP Yojana" had 4 fragment tables + stranded rows).
 function looksLikeDataRowText(text) {
   if (!text) return false;
-  const cells = findCells(text);
+  const cells = findRowCells(text);
   if (cells.length < 2) return false;                    // need 2+ columns
-  const { dataCells, reject } = splitSerial(cells);
+  const { dataCells, reject } = splitSerial(cells, text);
   if (reject) return false;                              // real numbered list ("1. ...")
   if (dataCells.length < 2) return false;                // need 2+ data columns
   const numData = dataCells.filter((c) => c.kind === "num");
+
+  // ── PURE VALUE REGION (2026-11-17) ── a row is a label followed by figures
+  // and NOTHING ELSE. tableRowFromText keeps the text in front of the first
+  // data cell and the cells themselves; every word after that first cell is
+  // deleted. This test used to let such lines through - any line with three
+  // numbers in it, however small, and any line with two money figures - and
+  // whenever two of them stood together they published as a table with the
+  // words gone:
+  //   post 6829  a whole paragraph on flood damage, ending "| २३ | ८८ | १०"
+  //   post 6586  "(a) If COD is delayed by more than | 6 | 18 | 3"
+  //   post 5343  the tenor header "Types of Loan Up to | 5 | 5 | 10 | 10"
+  // Corpus audit, all 1,356 posts: 2,528 loose lines passed the old test with
+  // words after their first figure. Not one is a row - sentences, regulation
+  // citations ("नियम २६ को उपनियम (१)"), tenor headers, contact lines, two
+  // label/value pairs on one line. A real row with a figure inside its LABEL
+  // ("Tier 1 Capital to RWA 9.31 10.34") is not lost: structuralRow seats it,
+  // and with the label whole instead of cut at the "1".
+  if (!isPureValueRegion(text.slice(dataCells[0].start))) return false;
 
   // ── D2 ── An ALL-DASH row ("२. बैंक मुद्दती निक्षेप - -") is a genuine
   // statement row whose every period column was blank in the source, so the OCR
@@ -1888,8 +2044,12 @@ function looksLikeDataRowText(text) {
 
   // A "-" placeholder is only trusted when the entire value region is numeric;
   // otherwise "कुल रकम रु. १,२३४,५६७ - जम्मा" would become a row.
+  // 2026-12-07: tested on the region with the cells blanked (valueRegionRest).
+  // On the raw region the danda of "५।००" counted as a letter, so every row
+  // mixing blanks and danda decimals was refused - post 7569's dividend table:
+  //   "नगद लाभांश (%) - ५।०० ३०।०० २१।०५२६ १५।०० १५।०० १५।०० ३।५५"
   if (numData.length !== dataCells.length &&
-      LETTER_RE.test(text.slice(dataCells[0].start))) {
+      LETTER_RE.test(valueRegionRest(text, dataCells))) {
     return false;
   }
 
@@ -1927,7 +2087,12 @@ function looksLikeDataRowText(text) {
       .length >= 2;
 
   if (numData.length <= 2 && !allDashRow && !countLedRow) {
-    if (!numData.every((c) => isFinancialNumeric(c.value))) return false;
+    // A danda decimal counts as financial here only in a row of 3+ cells, i.e.
+    // one whose other columns are blanks ("… लगानी (रु.) १०।०० - - - - - - -",
+    // post 7569). With two cells it stays out: "कारोबार समय १०।३० देखि ३।००".
+    const wide = dataCells.length >= 3;
+    if (!numData.every((c) => isFinancialNumeric(c.value) ||
+                              (wide && DANDA_DECIMAL_RE.test(c.value)))) return false;
     const label = text.substring(0, dataCells[0].start).trim();
     const wordCount = label.split(/\s+/).filter((w) => w.length > 0).length;
     if (wordCount < 2) {
@@ -1966,8 +2131,8 @@ const DATA_ROW_TAIL_OK_RE = /^[\s।.,%)\-–—*†॥]*$/;
 // heading whitelist: err strongly toward false negatives.
 function looksLikeDataRowLine(line) {
   if (!looksLikeDataRowText(line)) return false;
-  const { dataCells } = splitSerial(findCells(line));
-  if (LETTER_RE.test(line.slice(dataCells[0].start))) return false;
+  const { dataCells } = splitSerial(findRowCells(line), line);
+  if (LETTER_RE.test(valueRegionRest(line, dataCells))) return false;
   if (!DATA_ROW_TAIL_OK_RE.test(line.slice(dataCells[dataCells.length - 1].end))) return false;
   return true;
 }
@@ -2065,7 +2230,11 @@ const HEADER_WEAK_RES = [
   // above, so weak was 0 and the row was rejected outright.
   /\bas\s+on\b/i, /\bas\s+at\b/i, /\bun\s?audited\b/i, /\baudited\b/i,
   /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i,
-  /(?:आषाढ|असोज|कात्तिक|मंसिर|पुष|माघ|फागुन|चैत|बैशाख|जेठ|साउन|भदौ)/,
+  /(?:आषाढ|असोज|कात्तिक|मंसिर|पुष|माघ|फागुन|चैत|बैशाख|जेठ|साउन|भदौ|भाद्र)/,
+  // The rupee unit written with the long vowel or without its dot - "(रू)",
+  // "(रू.)", "(रु)". None of them matches /रु\./ above, so this can never count
+  // one unit twice. Post 7569: "विवरण २०८३ भाद्र १२ गतेको मूल्य (रू)".
+  /रू\.?\)|\(रु\)/,
   // Nepali (Bikram Sambat) months TRANSLITERATED — the english_content of a
   // statement labels its columns "Ashad 2079 (Rs.) Jestha 2079 (Rs.)", which
   // matched no marker at all (the Devanagari list above can't see Latin, and
@@ -2108,6 +2277,26 @@ function splitsIntoShortColumns(text) {
   }
   return false;
 }
+// FISCAL-YEAR column header: a short label, then two or more fiscal-year ranges
+// and nothing else -
+//   "आर्थिक वर्ष २०७५/७६ २०७६/७७ २०७७/७८ … २०८२/८३"        (post 7569)
+// No strong marker, and a "२०७५/७६" token is not a cell (TABLE_CELL_RE stops at
+// the slash), so the line was neither a header nor a row and stayed a loose
+// paragraph above its own table. Returns [label, fy1, fy2, …] or null.
+const FY_RANGE_TOKEN_RE = /^(?:\d{4}|[०-९]{4})\/(?:\d{2,4}|[०-९]{2,4})$/;
+function fiscalYearHeaderCells(text) {
+  if (!text) return null;
+  const toks = text.split(/\s+/).filter(Boolean);
+  let n = 0;
+  while (n < toks.length && FY_RANGE_TOKEN_RE.test(toks[toks.length - 1 - n])) n++;
+  if (n < 2) return null;
+  const labelToks = toks.slice(0, toks.length - n);
+  if (labelToks.length < 1 || labelToks.length > 4) return null;
+  const label = labelToks.join(" ");
+  if (!WORD_CHAR_RE.test(label) || /[\d०-९]/.test(label)) return null;
+  return [label, ...toks.slice(toks.length - n)];
+}
+
 function isTableHeaderRowLine(text) {
   if (!text) return false;
   if (text.includes("<")) return false;                 // never trust markup as a header
@@ -2135,6 +2324,7 @@ function isTableHeaderRowLine(text) {
   const markerText = text.replace(/_/g, " ");
   let weak = 0;
   for (const re of HEADER_WEAK_RES) if (re.test(markerText)) weak++;
+  if (fiscalYearHeaderCells(text)) return true;         // see fiscalYearHeaderCells
   const m = HEADER_STRONG_RE.exec(text);
   if (!m) {
     // ── HEADERLESS LABEL COLUMN ──
@@ -2567,11 +2757,23 @@ function continuationCells(text, cols) {
 // Single-line split — byte-identical to the pre-2026-07-31 headerCells.
 function headerCellsOneLine(text, cols) {
   if (cols < 2) return null;
+  if (cols === 2) {
+    // The label-column word, then everything else as the ONE value column:
+    //   "विवरण | २०८३ भाद्र १२ गतेको मूल्य (रू)"           (post 7569)
+    // Tried FIRST: the anchor sets cut such a line mid-date ("विवरण २०८३ भाद्र
+    // १२ | गतेको मूल्य (रू)") and the tail-unit cut leaves only "(रु.)".
+    const lm = text.match(
+      /^((?:(?:क्र\.?\s*सं\.?|S\.\s?N\.?|SN|S\/N)\s+)?(?:विवरण|शीर्षक|Particulars?|Description))\s+(\S.*)$/
+    );
+    if (lm) return [lm[1], lm[2].trim()];
+  }
   // Tightest anchor set first; stop at the first that hits `cols` exactly.
   for (const re of HEADER_SPLIT_SETS) {
     const parts = anchorSplit(text, re);
     if (parts.length === cols && anchorSplitValid(parts)) return parts;
   }
+  const fy = fiscalYearHeaderCells(text);
+  if (fy && fy.length === cols) return fy;
   const b = splitRepeatedSuffix(text, cols);
   if (b) return b;
   const u = splitByTrailingUnit(text, cols);
@@ -2660,16 +2862,200 @@ function headerCells(input, cols) {
 }
 
 function tableRowFromText(text) {
-  const cells = findCells(text);
+  const cells = findRowCells(text);
   if (cells.length === 0) return null;
   // Leading serial ("१ सूचीकृत शेयर …" / "१. बैंक मौज्दात …") stays inside the
   // label cell so every row is uniform [label, col1, col2] — matching the
   // serial-less जम्मा totals. Dash cells emit "-" verbatim (source-faithful; a
   // blank <td> reads as a rendering bug).
-  const { dataCells } = splitSerial(cells);
+  const { dataCells } = splitSerial(cells, text);
   const label = text.substring(0, dataCells[0].start).trim();
   const values = dataCells.map((c) => c.value);
   return [label, ...values];
+}
+
+// ── STRUCTURAL ROW (2026-11-17) ───────────────────────────────────────────────
+// looksLikeDataRowText decides row-ness from the SHAPE OF THE NUMBERS: two or
+// more cells that look like money. That is the right test for a line met cold,
+// where the alternative is a sentence. It is the wrong test for a line sitting
+// next to rows that are already confirmed, because a statement is full of rows
+// whose figures do not look like money:
+//   "Employees 274 243"                                   small counts
+//   "Investment Properties 0 0"                           zeros
+//   "Income Tax Expense 30 - -"                           note number + blanks
+//   "Provisions - 163,215,866"                            one-word label
+//   "Total Non - Current Assets 192,855,836 196,435,613"  dash inside the label
+//   "A. Net Interest Income (3.1 - 3.2) 47298.34 …"       figures inside the label
+//   "- Deferred Tax Expense - -"                          bullet-led label
+// Each one failed the money test, took detectFinancialTables' real-break arm
+// and CLOSED the table, so the reader saw the statement cut off mid-way and its
+// remaining rows as paragraphs. Corpus audit of the 488 posts published since
+// 2026-09-01: 554 tables ended directly above such a row (130 posts).
+//
+// A structural row is recognised by where its tokens SIT, not by what its
+// figures look like: the line ENDS in a run of two or more value tokens. That
+// alone proves nothing, so it is never enough on its own - the row must also
+// FIT a table that confirmed rows have already opened (fitStructuralRow), or be
+// claimed by the confirmed row that follows it (see `cand` in
+// detectFinancialTables). Stricter than looksLikeDataRowText in one respect: no
+// word may follow the first value, so numbered prose and date lines never
+// qualify ("… खुद नाफा १,२३४,५६७ र २०८०/८१ मा ९८७,६५४" ends in ONE token).
+const STRUCT_NUM_TOKEN_RE = /^\(?-?[\d०-९][\d०-९,]*(?:[.।][\d०-९]+)?%?\)?%?$/;
+const STRUCT_DASH_TOKEN_RE = /^[-–—]$/;
+const NP_MOBILE_RE = /^(?:9[678]\d{8}|९[६७८][०-९]{8})$/;
+
+// Kind of one value token, or null when the token is label text.
+//   pct  - carries a percent sign            fin - has a separator or a decimal
+//   int  - bare integer                      dash - explicit empty cell
+// "fin" is deliberately NARROWER than isFinancialNumeric: a long bare integer
+// is "int" here, because the lines that reach this test with one are phone
+// numbers far more often than unformatted amounts (which pass the cold test).
+function structValueKind(tok, isLast) {
+  if (STRUCT_DASH_TOKEN_RE.test(tok)) return "dash";
+  if (!STRUCT_NUM_TOKEN_RE.test(tok)) return null;
+  if (tok.endsWith(",")) return null;               // "Ashad 31, 2082" - a date, not a cell
+  if (NP_MOBILE_RE.test(tok)) return null;          // contact line
+  const opens = (tok.match(/\(/g) || []).length;
+  const closes = (tok.match(/\)/g) || []).length;
+  // Unbalanced parens mean the token is part of a label ("(2.1 to 2.7)") - with
+  // one exception: an opening paren on the LAST token is a negative the page
+  // edge clipped ("(25,528,80"). It is still that row's figure.
+  if (opens !== closes && !(isLast && opens === 1 && closes === 0)) return null;
+  if (tok.includes("%")) return "pct";
+  return /[,.।]/.test(tok) ? "fin" : "int";
+}
+
+// { label, values, kinds } when `text` ends in 2+ value tokens, else null.
+// `label` is everything in front of the run and may be "" (a subtotal printed
+// with no label); a non-empty label must contain a letter.
+function structuralRow(text) {
+  if (!text || text.includes("<")) return null;
+  const toks = text.split(/\s+/).filter(Boolean);
+  const kinds = [];
+  for (let i = toks.length - 1; i >= 0; i--) {
+    const kind = structValueKind(toks[i], i === toks.length - 1);
+    if (!kind) break;
+    kinds.unshift(kind);
+  }
+  // A bare year at the FRONT of the run closes the label, it is not a figure:
+  // "Balance at Ashad end 2083 834,338,432 -", "Net Profit for the period end
+  // 31 Ashoj, 2083 8,469,081". Seated as a cell it would put "2083" under a
+  // column of amounts.
+  while (kinds.length > 0 && kinds[0] === "int" &&
+         YEAR_LIKE_RE.test(toks[toks.length - kinds.length])) {
+    kinds.shift();
+  }
+  if (kinds.length < 2) return null;
+  const label = toks.slice(0, toks.length - kinds.length).join(" ");
+  if (label && !LETTER_RE.test(label)) return null;
+  if (LABEL_CONNECTOR_RE.test(label)) return null;    // tail of an expression, not cells
+  return { label, values: toks.slice(toks.length - kinds.length), kinds };
+}
+
+const isMoneyKind = (kind) => kind === "fin" || kind === "pct";
+const YEAR_LIKE_RE = /^(?:(?:19|20)\d{2}|(?:१९|२०)[०-९]{2})$/;
+const ZERO_PADDED_RE = /^[0०][\d०-९]+$/;
+// Lines that end in bare numbers without being rows: the label ENDS on a
+// contact / date word ("Kathmandu. Tel: 4412345 4412346", "मिति: १५ ४"). Checked
+// only for a row with no money in it, where the label is the only evidence
+// left. End-anchored on purpose - "Mobile Banking Users 4520 3987" is a row.
+const NOT_A_ROW_LABEL_RE =
+  /(?:(?:^|[^A-Za-z])(?:phone|tel|telephone|fax|mobile|contact|ward|page|date|dated)|फोन|फ्याक्स|मोबाइल|सम्पर्क|वडा|पृष्ठ|मिति)(?:\s*(?:no|number|नं)\.?)?\s*[:.\-]?$/i;
+
+// Cells of structural row `row` inside a table running at `cols` cells
+// (label + value columns), or null when it is not a row of THAT table.
+function fitStructuralRow(row, cols) {
+  if (!row || cols < 3) return null;
+  const want = cols - 1;
+  let { label, values, kinds } = row;
+
+  if (!label) {
+    // Subtotal with a blank label ("4,985,693 4,964,780" under a section):
+    // exactly one money figure per value column, nothing else.
+    return values.length === want && kinds.every((kd) => kd === "fin")
+      ? ["", ...values]
+      : null;
+  }
+
+  let folded = false;
+  if (values.length > want) {
+    // Surplus LEADING tokens are label text - "Base Rate as on Jestha 2083 -
+    // 5.97", "Net Cash Flow from Operating Activities (1) (१,२०१,१४२,७६८) -" -
+    // unless one of them is money, in which case the row really is wider and
+    // flushBuffer widens the table for it, exactly as it does for a cold row.
+    const surplus = values.length - want;
+    if (!kinds.slice(0, surplus).some(isMoneyKind)) {
+      label = `${label} ${values.slice(0, surplus).join(" ")}`;
+      values = values.slice(surplus);
+      kinds = kinds.slice(surplus);
+      folded = true;
+    }
+  }
+
+  // Money or a percent among the values: a row. A short one is padded and a
+  // wide one widens the table - never truncated, same as every other row.
+  if (kinds.some(isMoneyKind)) return [label, ...values];
+
+  // No money at all - small integers and dashes only. Nothing about the figures
+  // vouches for the line, so its SHAPE has to: exactly one token per column.
+  if (values.length !== want) return null;
+  // ...and when numbers were folded into the label to get there, the row must
+  // be ALL blanks ("Construction Income IFRIC 12 - - -", "Net Cash Flow from
+  // Investing Activities (3) - -"): with no figure left in it, the folded
+  // numbers can only have been label text. Without this any line ending in a
+  // long enough string of small integers would fold itself into a fit.
+  if (folded && !kinds.every((kd) => kd === "dash")) return null;
+  if (NOT_A_ROW_LABEL_RE.test(label)) return null;
+  const ints = values
+    .filter((v, i) => kinds[i] === "int")
+    .map((v) => v.replace(/[()\-]/g, ""));
+  // A bare year among them makes it a date or a period label, not a count:
+  // "Kathmandu, Ashad 31 2083", "Comparative figures 2083 2082". Costs the rare
+  // row whose small amount happens to read 1900-2099 - it stays a paragraph, as
+  // it does today.
+  if (ints.some((v) => YEAR_LIKE_RE.test(v))) return null;
+  if (ints.some((v) => ZERO_PADDED_RE.test(v))) return null;                      // "01 4412345": a phone number
+  return [label, ...values];
+}
+
+// ── SINGLE-VALUE ROW (2026-12-07) ─────────────────────────────────────────────
+// A statement with ONE value column -
+//   "विवरण २०८३ भाद्र १२ गतेको मूल्य (रू)"
+//   "नगद तथा नगद सरह १,०९२,७१०,३०२"
+//   "प्राप्त गर्नुपर्ने रकमहरू २०,९५९,१४४"
+// - has one cell per line. looksLikeDataRowText needs two and structuralRow
+// needs two trailing value tokens, so not one row of such a table was ever
+// confirmed and the whole statement published as paragraphs (post 7569, NMB
+// Fifty: two statements, 24 rows, 0 <table>).
+// One figure behind a label is also what half the sentences in a notice look
+// like, so this is the narrowest shape that still reads those rows:
+//   * exactly ONE cell on the line, and the line ENDS on it,
+//   * a label with a word in it and NO digit and no danda (dates, clause
+//     numbers and sentences all carry one),
+//   * a short label, not the front half of an expression, not a contact line.
+// And it is never a row on its own word: detectFinancialTables takes it only
+// in a RUN - three "strong" ones (thousands separator, 7+ characters) with
+// nothing but section bands between them open a two-column table, and after
+// that the weaker ones ("… मूल्य ९.९७", a blank "-") may join it.
+// Returns { cells: [label, value], kind: 'num' | 'dash', strong } or null.
+function singleValueRow(text) {
+  if (!text || text.includes("<")) return null;
+  const cells = findCells(text);
+  if (cells.length !== 1) return null;
+  const c = cells[0];
+  if (text.slice(c.end).trim() !== "") return null;
+  const label = text.slice(0, c.start).trim();
+  if (!label || !WORD_CHAR_RE.test(label)) return null;
+  if (/[\d०-९।]/.test(label)) return null;
+  if (label.length > 110 || label.split(/\s+/).length > 12) return null;
+  if (LABEL_CONNECTOR_RE.test(label) || NOT_A_ROW_LABEL_RE.test(label)) return null;
+  if (c.kind === "dash") return { cells: [label, c.value], kind: "dash", strong: false };
+  const v = c.value;
+  if ((v.match(/\(/g) || []).length !== (v.match(/\)/g) || []).length) return null;
+  // A separator, a decimal point or a percent sign. A bare integer is refused
+  // even when long: behind a label it is a phone or registration number.
+  if (!/[,.%]/.test(v)) return null;
+  return { cells: [label, v], kind: "num", strong: /,/.test(v) && v.length >= 7 };
 }
 
 // ── D3 ── WRAPPED LABEL. A row label too long for its column wraps onto two
@@ -2813,7 +3199,22 @@ function modeOf(nums) {
 //      column identity we refuse to make over rows known to disagree. Minimum
 //      run is 2 data rows, relaxed to 1 directly under a promoted header.
 function detectFinancialTables(html) {
-  const blocks = html.split(/\n/);
+  return detectFinancialTablesFromBlocks(String(html).split(/\n/));
+}
+
+// The table pass proper. `blocks` holds one entry per source block:
+//   * a STRING is an HTML block exactly as structureToHtml emits it - the only
+//     kind detectFinancialTables ever passes in;
+//   * an OBJECT is a PRE-CLASSIFIED entry from a table that is already
+//     published (retableStoredHtml). Its row-ness is not re-judged - the cells
+//     were decided when the post was written and words may have been dropped
+//     from them since, so re-reading them as text could only lose more:
+//       { pre: 'row',  cells, block }        a data row
+//       { pre: 'band', text, block }         a full-width section band
+//       { pre: 'head', cells, text, block }  a <thead>; opens a table of its own
+//       { pre: 'opaque', block }             a table this code did not write
+//     `block` is the <p> to fall back to if the entry is ever spilled.
+function detectFinancialTablesFromBlocks(blocks) {
   const out = [];
   // Buffer / pending entries:
   //   { kind: 'data',    block, cells }
@@ -2833,13 +3234,71 @@ function detectFinancialTables(html) {
   // order between a divider and a header must be preserved. No cap on length —
   // balance sheets often have 5-7 consecutive sub-section labels.
   let pending = [];
+  // 2026-12-07 - true while the open table is a SINGLE-VALUE run (label + one
+  // figure, see singleValueRow). `pending` may then also hold
+  //   { kind: 'cand1', block, cells, strong }
+  // a single-value line met before such a table exists. Three strong ones in
+  // the queue open the table; a confirmed row of any other width, a column
+  // header or a real break spills them back as the paragraphs they were.
+  let singleRun = false;
 
   const normText = (s) => String(s).replace(/\s+/g, " ").trim();
 
-  const commitDataRow = (cells, block) => {
+  // 2026-11-17 - `pending` may also hold STRUCTURAL-ROW CANDIDATES:
+  //   { kind: 'cand', block, row }      row = structuralRow(text)
+  // A structural row met before the table is established (fewer than two
+  // confirmed rows) cannot be judged yet - there is no column count to fit it
+  // to. It waits here, like a divider or a header, for the next CONFIRMED row.
+  // That row's width then decides: every candidate that fits becomes a data
+  // row in source order; one that does not fit was a real break after all, so
+  // it and everything queued before it spill verbatim and the table starts
+  // after it. This is what lets a statement keep its first rows when they are
+  // the unusual ones - post 6854 opened on "Inventories 7 12,462,888.49 -"
+  // (note number + blank) and lost its header along with that row.
+  const resolveCandidates = (cols) => {
+    let lastBad = -1;
+    for (let i = 0; i < pending.length; i++) {
+      const p = pending[i];
+      if (p.kind === "cand1") {
+        if (cols !== 2) lastBad = i;                 // not a row of a wider table
+        continue;
+      }
+      if (p.kind !== "cand") continue;
+      p.cells = fitStructuralRow(p.row, cols);
+      if (!p.cells) lastBad = i;
+    }
+    if (lastBad >= 0) {
+      flushBuffer();
+      for (const p of pending.slice(0, lastBad + 1)) out.push(p.block);
+      pending = pending.slice(lastBad + 1);
+    }
+    pending = pending.map((p) =>
+      p.kind === "cand" || p.kind === "cand1"
+        ? { kind: "data", block: p.block, cells: p.cells }
+        : p
+    );
+  };
+
+  // `width` = the column count this row vouches for, when that is more than its
+  // own cell count: a row from a published table arrives with its padding
+  // stripped, but the table it sat in was `width` wide and the candidates
+  // waiting above it must be fitted to THAT.
+  const commitDataRow = (cells, block, width) => {
+    // A row of any other width ends a single-value table: the two never share
+    // a grid (flushBuffer would fold the wider row's figures into its label).
+    if (singleRun && Math.max(width || 0, cells.length) !== 2) flushBuffer();
+    resolveCandidates(Math.max(width || 0, cells.length));
     for (const p of pending) buffer.push(p);
     pending = [];
     buffer.push({ kind: "data", block, cells });
+  };
+
+  // Close the run at a real break: flush the table, spill whatever was still
+  // tentative (dividers, headers, unconfirmed candidates) back out verbatim.
+  const closeRun = () => {
+    flushBuffer();
+    for (const p of pending) out.push(p.block);
+    pending = [];
   };
 
   // Column count the open table is running at, or -1 when the run is too short
@@ -2851,6 +3310,7 @@ function detectFinancialTables(html) {
   };
 
   const flushBuffer = () => {
+    singleRun = false;
     // Pop ALL trailing non-data entries (a divider or header with no data row
     // after it) back out past the </table>.
     const trailing = [];
@@ -2922,8 +3382,17 @@ function detectFinancialTables(html) {
       return cs.length;
     };
     const overWide = dataEntries.some((e) => renderWidth(e) > cols);
-    const theadCells =
-      headerEntry && !overWide ? headerCells(headerEntry.texts, cols) : null;
+    // A header that came from a published <thead> (retableStoredHtml) carries
+    // the cells it was split into then. They are reused as they are, never
+    // re-split from text - and only while the table still has that many
+    // columns; otherwise the header falls back to a band like any other header
+    // that cannot be seated.
+    let theadCells = null;
+    if (headerEntry && !overWide) {
+      theadCells = headerEntry.fixedCells
+        ? (headerEntry.fixedCells.length === cols ? headerEntry.fixedCells : null)
+        : headerCells(headerEntry.texts, cols);
+    }
 
     // A confirmed, adjacent, splittable header is strong evidence of a table,
     // so ONE data row under it is enough — this rescues the isolated
@@ -2980,6 +3449,36 @@ function detectFinancialTables(html) {
 
   for (let bi = 0; bi < blocks.length; bi++) {
     const block = blocks[bi];
+
+    // ── Pre-classified entry from a published table (retableStoredHtml) ──
+    if (typeof block !== "string") {
+      if (block.pre === "row") {
+        commitDataRow(block.cells, block.block, block.width);
+      } else if (block.pre === "band") {
+        const cold =
+          !buffer.some((e) => e.kind === "data") &&
+          !pending.some((e) => e.kind === "header");
+        pending.push({ kind: "divider", block: block.block, text: block.text, cold });
+      } else if (block.pre === "head") {
+        // A published <thead> always opens a table of its own. Running on into
+        // it would put the next statement's rows under this one's columns, and
+        // a second header in one table is demoted to a band (or, when it reads
+        // the same, swallowed) - either way a published header would change.
+        closeRun();
+        pending.push({
+          kind: "header",
+          block: block.block,
+          texts: [block.text],
+          text: block.text,
+          fixedCells: block.cells,
+        });
+      } else {
+        closeRun();
+        out.push(block.block);
+      }
+      continue;
+    }
+
     if (!block.trim()) continue;
     const bare = bareBlockText(block);
     const text = unescapeBasic(bare !== null ? bare : block.replace(/^<p>|<\/p>$/g, "").trim());
@@ -2993,8 +3492,8 @@ function detectFinancialTables(html) {
     // !isBridgeLabelLoose keeps every real section band out.
     if (bare !== null && isOrphanRowLabel(text) && !isBridgeLabelLoose(text)) {
       let nj = bi + 1;
-      while (nj < blocks.length && !blocks[nj].trim()) nj++;
-      const nb = nj < blocks.length ? blocks[nj] : null;
+      while (nj < blocks.length && typeof blocks[nj] === "string" && !blocks[nj].trim()) nj++;
+      const nb = nj < blocks.length && typeof blocks[nj] === "string" ? blocks[nj] : null;
       const nbare = nb !== null ? bareBlockText(nb) : null;
       const ntext = nbare !== null ? unescapeBasic(nbare) : null;
       if (ntext !== null && isValuesOnlyLine(ntext)) {
@@ -3020,6 +3519,18 @@ function detectFinancialTables(html) {
     // (post 5632) satisfied looksLikeTableRow on those three years and was
     // committed as a data ROW, leaving both its tables header-less.
     const headerWins = bare !== null && isTableHeaderRowLine(text);
+
+    // Single-value row (see singleValueRow): taken only into an open
+    // single-value table, or queued while NO table is open. Inside a wider
+    // table nothing changes - the line goes on to the arms it always took.
+    const single =
+      bare !== null && block.startsWith("<p>") ? singleValueRow(text) : null;
+    const hasData = buffer.some((e) => e.kind === "data");
+    const singleOpen = single !== null && singleRun && hasData;
+    const takeSingle =
+      single !== null &&
+      (singleOpen ||
+        (!hasData && (single.kind === "num" || pending.some((p) => p.kind === "cand1"))));
 
     if (looksLikeTableRow(block, text) && !headerWins) {
       // Confirmed data row — absorb the whole tentative queue in source order,
@@ -3048,6 +3559,13 @@ function detectFinancialTables(html) {
       openHeader.block = `${openHeader.block}\n${block}`;
 
     } else if (bare !== null && isTableHeaderRowLine(text)) {
+      // Unconfirmed structural candidates never cross a column header. Promoted
+      // later, they would render UNDER a header that was printed after them -
+      // rows of the previous statement inside the next one's table. They stay
+      // where the source put them: loose, above the header.
+      if (pending.some((p) => p.kind === "cand" || p.kind === "cand1")) closeRun();
+      // A column header under a single-value table opens the next table.
+      if (singleRun) flushBuffer();
       // A header whose FIRST printed line repeats one already inside the open
       // table is the same column header reprinted at the top of the next boxed
       // section. When a caption/band arrived since the last data row, CLOSE the
@@ -3071,6 +3589,22 @@ function detectFinancialTables(html) {
       }
       pending.push({ kind: "header", block, texts: [text], text });
 
+    } else if (takeSingle) {
+      // ── SINGLE-VALUE ROW ── before the bridge-label arm on purpose: a blank
+      // row ("परिशोधित मूल्यमा लेखांकित वित्तीय सम्पत्ति -") has no digit and
+      // would otherwise be taken as a section band.
+      if (singleOpen) {
+        commitDataRow(single.cells, block);
+      } else {
+        pending.push({ kind: "cand1", block, cells: single.cells, strong: single.strong });
+        if (pending.filter((p) => p.kind === "cand1" && p.strong).length >= 3) {
+          resolveCandidates(2);
+          for (const p of pending) buffer.push(p);
+          pending = [];
+          singleRun = true;
+        }
+      }
+
     } else if (bare !== null && isBridgeLabelLoose(text)) {
       const cold =
         !buffer.some((e) => e.kind === "data") &&
@@ -3088,19 +3622,152 @@ function detectFinancialTables(html) {
       pending.push({ kind: "divider", block, text: headingBandText(block), cold: false });
 
     } else {
-      // Real break in the table run.
-      flushBuffer();
-      for (const p of pending) out.push(p.block);
-      pending = [];
-      out.push(block);
+      // ── STRUCTURAL ROW (2026-11-17) ── last stop before the break arm, so it
+      // can only ever turn a line that used to END the table into a row of it;
+      // every line an earlier branch claims is untouched. See structuralRow.
+      //   * table established (2+ confirmed rows): fit it to the running column
+      //     count and commit, or fall through to the break.
+      //   * exactly ONE confirmed row: commit only a money-bearing row of that
+      //     row's exact width - the pair is as good as two cold rows.
+      //   * otherwise queue it as a candidate for the next confirmed row to
+      //     judge (resolveCandidates). A blank-label subtotal is never queued:
+      //     cold, it is indistinguishable from an orphaned values line (D4).
+      const srow = bare !== null ? structuralRow(text) : null;
+      let taken = false;
+      if (srow) {
+        const cols = runningCols();
+        if (cols !== -1) {
+          const cells = fitStructuralRow(srow, cols);
+          if (cells) {
+            commitDataRow(cells, block);
+            taken = true;
+          }
+        } else if (srow.label) {
+          const confirmed = buffer.filter((e) => e.kind === "data");
+          const width = confirmed.length === 1 ? confirmed[0].cells.length : -1;
+          const cells = width !== -1 ? fitStructuralRow(srow, width) : null;
+          if (cells && cells.length === width && srow.kinds.some(isMoneyKind)) {
+            commitDataRow(cells, block);
+          } else {
+            pending.push({ kind: "cand", block, row: srow });
+          }
+          taken = true;
+        }
+      }
+      if (!taken) {
+        // Real break in the table run.
+        closeRun();
+        out.push(block);
+      }
     }
   }
   // End of input — flush remaining buffer + any trailing tentative entries.
-  flushBuffer();
-  for (const p of pending) out.push(p.block);
-  pending = [];
+  closeRun();
 
   return out.join("\n");
+}
+
+// ─── Re-running the table pass over a PUBLISHED body (2026-11-17) ───
+//
+// A post keeps the HTML that the code of its own day produced. Fixing the table
+// pass therefore fixes nothing already published: about 500 posts carry a table
+// that stops short, with its remaining rows as paragraphs underneath. Re-OCRing
+// them would cost quota and re-roll every figure; the text is all there, only
+// the grouping is wrong. retableStoredHtml regroups it.
+//
+// Every block of a published body is one of the shapes below - the complete
+// list of what structureToHtml and flushBuffer have ever written (audited
+// across all 1,356 announcements, 2,687 bodies: no other shape exists). A body
+// holding ANYTHING else has been edited by hand in the admin editor, and is
+// refused whole: a rich-text table spread over several lines would otherwise
+// have the <p> inside its cells read as loose rows and wrapped in a second
+// table.
+const STORED_BLOCK_RES = [
+  /^<p>[^<]*<\/p>$/,
+  /^<p><strong>[^<]*<\/strong>[^<]*<\/p>$/,
+  /^<p><em>[^<]*<\/em><\/p>$/,
+  /^<h2 style="text-align:center">[^<]*<\/h2>$/,
+  /^<h3>[^<]*<\/h3>$/,
+  /^<h3 style="text-align:center">[^<]*<\/h3>$/,
+  /^<ol>$/,
+  /^<\/ol>$/,
+  /^<li>[^<]*<\/li>$/,
+];
+
+// A table as flushBuffer writes it. Two generations exist in the archive:
+//   current   <table>[<thead>…</thead>]<tbody>ROWS</tbody></table>
+//   pre-Aug   <table>ROWS</table>                 (2,789 tables, no header ever)
+// ROWS are data rows (<td> cells) and section bands (<td colspan><strong>).
+const STORED_ROW_SRC =
+  '(?:<tr><td colspan="\\d+"><strong>[^<]*<\\/strong><\\/td><\\/tr>|<tr>(?:<td>[^<]*<\\/td>)+<\\/tr>)';
+const STORED_TABLE_RE = new RegExp(
+  '^<table>(?:<thead><tr>((?:<th scope="col">[^<]*<\\/th>)+)<\\/tr><\\/thead>)?' +
+    `(?:<tbody>(${STORED_ROW_SRC}+)<\\/tbody>|(${STORED_ROW_SRC}+))<\\/table>$`
+);
+
+// Pre-classified entries for one published <table> block, or null when the
+// block is not a table this code wrote.
+function parseStoredTable(block) {
+  const m = STORED_TABLE_RE.exec(block);
+  if (!m) return null;
+  if (m[1] && !m[2]) return null;                 // a <thead> only ever came with <tbody>
+  const entries = [];
+  const asBlock = (text) => `<p>${escapeHtml(text)}</p>`;
+  if (m[1]) {
+    const cells = [...m[1].matchAll(/<th scope="col">([^<]*)<\/th>/g)].map((x) => unescapeBasic(x[1]));
+    const text = cells.filter(Boolean).join(" ");
+    entries.push({ pre: "head", cells, text, block: asBlock(text) });
+  }
+  for (const r of (m[2] || m[3]).matchAll(/<tr>(.*?)<\/tr>/g)) {
+    const band = /^<td colspan="\d+"><strong>([^<]*)<\/strong><\/td>$/.exec(r[1]);
+    if (band) {
+      const text = unescapeBasic(band[1]);
+      entries.push({ pre: "band", text, block: asBlock(text) });
+      continue;
+    }
+    const cells = [...r[1].matchAll(/<td>([^<]*)<\/td>/g)].map((x) => unescapeBasic(x[1]));
+    const width = cells.length;
+    // Trailing empty cells are padding flushBuffer added to square the table.
+    // A value is never empty, so nothing real is dropped; the row is padded
+    // again to whatever width the regrouped table ends up with. `width` keeps
+    // the published table's column count for the candidates waiting above it.
+    while (cells.length > 1 && cells[cells.length - 1] === "") cells.pop();
+    entries.push({ pre: "row", cells, width, block: asBlock(cells.filter(Boolean).join(" ")) });
+  }
+  return entries;
+}
+
+// The table pass over a published body. Returns the regrouped HTML - identical
+// in every word, differing only in which lines sit inside a <table> - or NULL
+// when the body is not wholly this pipeline's own markup and must be left alone.
+//
+// What it can and cannot do, by construction:
+//   * rows, bands and headers of a published table go back in exactly as they
+//     were (pre-classified, see detectFinancialTablesFromBlocks) - never
+//     re-read as text, never re-split;
+//   * loose lines around them are judged by the current rules, so a line that
+//     used to end the table can now join it, tables that were one statement
+//     can rejoin, and a column-header line left loose above a headerless table
+//     can become its <thead>;
+//   * it cannot restore a word that was dropped when the post was first built
+//     (the sentences-as-rows bug) - those need the notice read again.
+// Callers that WRITE the result back must still verify it (retable-posts.js
+// does: every word, every published row and every published header accounted
+// for). This function only regroups; it does not vouch.
+function retableStoredHtml(html) {
+  const blocks = [];
+  for (const block of String(html || "").split(/\n/)) {
+    if (!block.trim()) continue;
+    if (block.startsWith("<table")) {
+      const entries = parseStoredTable(block);
+      if (!entries) return null;
+      blocks.push(...entries);
+      continue;
+    }
+    if (!STORED_BLOCK_RES.some((re) => re.test(block))) return null;
+    blocks.push(block);
+  }
+  return detectFinancialTablesFromBlocks(blocks);
 }
 
 // ─── Build the news payload ───
@@ -3283,17 +3950,33 @@ async function fetchAndProcessOne(item, indexLabel) {
 
 // ─── Main ───
 async function main() {
-  // Offline classification harness — must run BEFORE anything that touches the
-  // network, the readline prompt or the Gemini keys.
+  // Offline harnesses — must run BEFORE anything that touches the network, the
+  // readline prompt or the Gemini keys.
+  if (cliRetable) {
+    // \r\n -> \n: git may check the fixture out with CRLF, and a block ending
+    // in "\r" is no longer one of the shapes retableStoredHtml recognises.
+    const stored = fs.readFileSync(cliRetable, "utf8").replace(/\r\n/g, "\n");
+    const regrouped = retableStoredHtml(stored);
+    console.log(
+      "\n--- HTML ---\n" +
+        (regrouped === null ? "(refused: not this pipeline's own markup)" : regrouped)
+    );
+    closeRL();
+    return;
+  }
   if (cliClassify) {
     const raw = fs.readFileSync(cliClassify, "utf8");
     const cleaned = cleanOcrText(raw);
     for (const l of cleaned.split(/\n+/).map((s) => s.trim()).filter((s) => s.length > 1)) {
-      // H = isTableHeaderRowLine, D = looksLikeDataRowText. Lets the corpus
-      // audit tell a table that has NO header in the SOURCE (correctly
-      // header-less) apart from one whose header was missed.
+      // H = isTableHeaderRowLine, D = looksLikeDataRowText, S = structuralRow
+      // (a row only next to confirmed rows). Lets the corpus audit tell a table
+      // that has NO header in the SOURCE (correctly header-less) apart from one
+      // whose header was missed, and a row that needs a neighbour from one that
+      // stands on its own.
       const mark =
-        (isTableHeaderRowLine(l) ? "H" : "-") + (looksLikeDataRowText(l) ? "D" : "-");
+        (isTableHeaderRowLine(l) ? "H" : "-") +
+        (looksLikeDataRowText(l) ? "D" : "-") +
+        (structuralRow(l) ? "S" : "-");
       console.log(`${mark} ${classifyLine(l).padEnd(18)}| ${l}`);
     }
     console.log("\n--- HTML ---\n" + detectFinancialTables(structureToHtml(cleaned)));
@@ -3472,7 +4155,23 @@ async function main() {
   console.log(`Next: node batch-post-news.js --file=${path.basename(OUTPUT_FILE)}\n`);
 }
 
-main().catch((e) => {
-  console.error("\nFatal error:", e.message);
-  process.exit(1);
-});
+// Run only when started as a script (node fetch-announcements.js …), which is
+// how the workflow, auto-post-announcements.js and check-tables.js all start
+// it. retable-posts.js loads this file with require() for the table pass and
+// must not trigger a scrape.
+if (require.main === module) {
+  main().catch((e) => {
+    console.error("\nFatal error:", e.message);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  detectFinancialTables,
+  retableStoredHtml,
+  parseStoredTable,
+  structureToHtml,
+  cleanOcrText,
+  escapeHtml,
+  unescapeBasic,
+};
